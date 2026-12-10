@@ -1,0 +1,28 @@
+"""Original two-glyph font fixture for a monochrome instrument panel."""
+
+FONT = b'''STARTFONT 2.1
+FONT lab-panel
+SIZE 5 75 75
+FONTBOUNDINGBOX 4 5 -1 -1
+CHARS 2
+STARTCHAR A
+ENCODING 65
+SWIDTH 500 0
+DWIDTH 4 0
+BBX 3 3 -1 0
+BITMAP
+40
+A0
+E0
+ENDCHAR
+STARTCHAR B
+ENCODING 66
+SWIDTH 400 0
+DWIDTH 3 0
+BBX 2 2 0 -1
+BITMAP
+C0
+80
+ENDCHAR
+ENDFONT
+'''
