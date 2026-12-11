@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass
 import re
+import struct
+import threading
+import zlib
 
 
 class FontError(ValueError):
@@ -417,3 +420,283 @@ def render_bundle(stream, text, width, height, baseline):
     by_number = dict(fonts)
     return (_frame(by_number, choices, codes, width, height, baseline),
             choices, tuple(rejected))
+
+
+# Incremental font volume ---------------------------------------------------
+#
+# Page 0 and page 1 are checksummed directory slots; pages 2..143 are record
+# slots holding at most one glyph each.  A directory maps each encoding to its
+# record page.  An update copies the replaced glyphs into pages that no
+# directory or live view needs, then commits a complete new directory into the
+# slot that is not live.  A torn commit cannot pass its checksum, so reopening
+# observes either the entire old directory or the entire new one.  Record pages
+# referenced by a live view are never reused, so a view keeps its generation.
+
+_PAGE_SIZE = 1024
+_PAGE_COUNT = 144
+_SLOT_FIRST = 2
+_SLOT_COUNT = _PAGE_COUNT - _SLOT_FIRST
+_BODY_SIZE = _PAGE_SIZE - 4
+_DIRECTORY_MAGIC = b'BDFV'
+_RECORD_MAGIC = b'BDFG'
+_VOLUME_CAPACITY = 128
+_PATCH_LIMIT = 8
+_MAX_VIEWS = 2
+_RECORD_HEADER = struct.Struct('>4sIBBbbBBH')
+_DIRECTORY_HEADER = struct.Struct('>4sIH')
+_DIRECTORY_ENTRY = struct.Struct('>IH')
+
+
+class _VolumeError(FontError):
+    """A damaged or inconsistent page; callers only ever see ``FontError``."""
+
+
+def _checksum(data):
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _seal(body):
+    if len(body) > _BODY_SIZE:
+        raise FontError('font volume page overflow')
+    padded = bytes(body) + bytes(_BODY_SIZE - len(body))
+    return padded + struct.pack('<I', _checksum(padded))
+
+
+def _unseal(page, label):
+    if not isinstance(page, (bytes, bytearray)) or len(page) != _PAGE_SIZE:
+        raise _VolumeError('invalid %s page' % label)
+    body = bytes(page[:_BODY_SIZE])
+    if struct.unpack('<I', page[_BODY_SIZE:])[0] != _checksum(body):
+        raise _VolumeError('invalid %s checksum' % label)
+    return body
+
+
+def _pack_record(code, entry):
+    rows = b''.join(struct.pack('>Q', bits) for bits in entry.rows)
+    body = _RECORD_HEADER.pack(_RECORD_MAGIC, code, entry.width, entry.height,
+                               entry.x, entry.y, entry.advance, 0, len(rows))
+    return _seal(body + rows)
+
+
+def _unpack_record(page):
+    body = _unseal(page, 'record')
+    magic, code, width, height, x, y, advance, flags, length = (
+        _RECORD_HEADER.unpack_from(body))
+    if magic != _RECORD_MAGIC or flags != 0:
+        raise _VolumeError('invalid record header')
+    if not (0 <= code <= 0x10FFFF and 1 <= width <= 64 and 1 <= height <= 64
+            and -64 <= x <= 64 and -64 <= y <= 64 and 0 <= advance <= 128
+            and length == 8 * height
+            and _RECORD_HEADER.size + length <= _BODY_SIZE):
+        raise _VolumeError('invalid record metrics')
+    offset = _RECORD_HEADER.size
+    rows = tuple(struct.unpack('>Q', body[offset + 8 * r:offset + 8 * r + 8])[0]
+                 for r in range(height))
+    return code, Glyph(width, height, x, y, advance, rows)
+
+
+def _pack_directory(generation, entries):
+    body = _DIRECTORY_HEADER.pack(_DIRECTORY_MAGIC, generation, len(entries))
+    for code, page in sorted(entries.items()):
+        body += _DIRECTORY_ENTRY.pack(code, page)
+    return _seal(body)
+
+
+def _unpack_directory(page):
+    body = _unseal(page, 'directory')
+    magic, generation, count = _DIRECTORY_HEADER.unpack_from(body)
+    if magic != _DIRECTORY_MAGIC or count > _VOLUME_CAPACITY:
+        raise _VolumeError('invalid directory header')
+    if _DIRECTORY_HEADER.size + _DIRECTORY_ENTRY.size * count > _BODY_SIZE:
+        raise _VolumeError('invalid directory size')
+    entries = {}
+    seen = set()
+    at = _DIRECTORY_HEADER.size
+    for _ in range(count):
+        code, page = _DIRECTORY_ENTRY.unpack_from(body, at)
+        at += _DIRECTORY_ENTRY.size
+        if code in entries or not _SLOT_FIRST <= page < _PAGE_COUNT or page in seen:
+            raise _VolumeError('invalid directory entry')
+        entries[code] = page
+        seen.add(page)
+    return generation, entries
+
+
+class FontBank:
+    """A persistent glyph volume that can absorb small BDF patches.
+
+    ``format`` creates a volume from an initial BDF body; ``open`` recovers the
+    newest committed generation from the device.  ``update`` replaces the
+    encodings named by a small BDF body and commits them durably.
+    """
+
+    def __init__(self, device, generation, active_slot, entries):
+        self._device = device
+        self._generation = generation
+        self._active_slot = active_slot
+        self._entries = entries
+        self._lock = threading.RLock()
+        self._update_lock = threading.Lock()
+        self._views = set()
+
+    # -- construction -----------------------------------------------------
+
+    @classmethod
+    def format(cls, device, stream):
+        font = _parse_font(records(stream))
+        if not 1 <= len(font) <= _VOLUME_CAPACITY:
+            raise FontError('invalid initial font size')
+        if len(font) > _SLOT_COUNT:
+            raise FontError('font volume is full')
+        pages = [_pack_record(code, font[code]) for code in sorted(font)]
+        entries = {code: _SLOT_FIRST + index
+                   for index, code in enumerate(sorted(font))}
+        directory = _pack_directory(1, entries)
+        empty = _pack_directory(0, {})
+        for index, page in enumerate(pages):
+            device.write_page(_SLOT_FIRST + index, page)
+        device.write_page(0, directory)
+        # Scrub any stale directory in the other slot so a reused device cannot
+        # resurrect an older generation.
+        device.write_page(1, empty)
+        return cls(device, 1, 0, entries)
+
+    @classmethod
+    def open(cls, device):
+        best = None
+        for slot in (0, 1):
+            try:
+                generation, entries = _unpack_directory(device.read_page(slot))
+            except _VolumeError:
+                continue
+            if best is None or generation > best[0]:
+                best = (generation, slot, entries)
+        if best is None:
+            raise FontError('no valid font volume')
+        generation, slot, entries = best
+        return cls(device, generation, slot, entries)
+
+    # -- updates ----------------------------------------------------------
+
+    def update(self, stream):
+        """Replace the encodings in ``stream``; commit before returning."""
+        patch = _parse_font(records(stream))
+        if not 1 <= len(patch) <= _PATCH_LIMIT:
+            raise FontError('invalid patch size')
+        with self._update_lock:
+            self._commit(patch)
+
+    def _commit(self, patch):
+        with self._lock:
+            current = dict(self._entries)
+            generation = self._generation
+            active = self._active_slot
+            for code in patch:
+                if code not in current:
+                    raise FontError('patch references an absent encoding')
+        free = self._free_pages(current)
+        if len(free) < len(patch):
+            # A long-lived view may pin generations whose pages are no longer
+            # referenced by the live directory.  Copy its glyphs into memory so
+            # those pages become reusable; pixel output is unchanged.
+            for view in list(self._views):
+                view._materialize()
+            free = self._free_pages(current)
+            if len(free) < len(patch):
+                raise FontError('font volume is full')
+
+        # Every write below is a fresh page, so an interruption here leaves the
+        # live directory untouched and the previous generation fully readable.
+        placements = {}
+        for code, page in zip(sorted(patch), free):
+            self._device.write_page(page, _pack_record(code, patch[code]))
+            placements[code] = page
+
+        updated = dict(current)
+        updated.update(placements)
+        new_generation = generation + 1
+        target = 1 - active
+        self._device.write_page(target, _pack_directory(new_generation, updated))
+
+        with self._lock:
+            self._entries = updated
+            self._generation = new_generation
+            self._active_slot = target
+
+    def _free_pages(self, current):
+        with self._lock:
+            reserved = set(current.values())
+            for view in self._views:
+                reserved.update(view._pages)
+        return [page for page in range(_SLOT_FIRST, _PAGE_COUNT)
+                if page not in reserved]
+
+    # -- reading ----------------------------------------------------------
+
+    def view(self):
+        """Pin the currently committed generation and return a reader."""
+        with self._lock:
+            if len(self._views) >= _MAX_VIEWS:
+                raise FontError('too many open views')
+            view = _VolumeView(self, dict(self._entries))
+            self._views.add(view)
+            return view
+
+    def _release(self, view):
+        with self._lock:
+            self._views.discard(view)
+
+
+class _VolumeView:
+    """A lazily-read, pinned snapshot of one committed generation."""
+
+    def __init__(self, bank, entries):
+        self._bank = bank
+        self._device = bank._device
+        self._entries = entries
+        self._pages = frozenset(entries.values())
+        self._glyphs = {}
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def render(self, text, width, height, baseline):
+        if self._closed:
+            raise FontError('view is closed')
+        if (any(type(v) is not int for v in (width, height, baseline))
+                or not 1 <= width <= 1024 or not 1 <= height <= 128
+                or not 0 <= baseline < height
+                or not isinstance(text, str) or len(text) > 256):
+            raise FontError('invalid panel dimensions or text size')
+        with self._lock:
+            if self._closed:
+                raise FontError('view is closed')
+            glyphs = {}
+            for char in text:
+                code = ord(char)
+                entry = self._glyphs.get(code)
+                if entry is None:
+                    page = self._entries.get(code)
+                    if page is None:
+                        raise FontError(f'missing glyph for U+{code:04X}')
+                    found_code, entry = _unpack_record(self._device.read_page(page))
+                    if found_code != code:
+                        raise _VolumeError('record does not match its directory')
+                    self._glyphs[code] = entry
+                glyphs[code] = entry
+        return render(glyphs, text, width, height, baseline)
+
+    def _materialize(self):
+        """Load every pinned glyph so its device pages can be reused."""
+        with self._lock:
+            for code, page in self._entries.items():
+                if code not in self._glyphs:
+                    found_code, entry = _unpack_record(self._device.read_page(page))
+                    if found_code != code:
+                        raise _VolumeError('record does not match its directory')
+                    self._glyphs[code] = entry
+            self._pages = frozenset()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._bank._release(self)

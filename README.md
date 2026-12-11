@@ -6,6 +6,33 @@
 
 Python 3.11 standard library. The synthetic fixture defines glyphs A and B. The demo renders the row `##..##.` at the baseline and rejects a damaged bitmap row.
 
+## Incremental font volumes
+
+`FontBank` stores glyphs on a block device so a full library survives restarts
+and can absorb small patches.
+
+- `FontBank.format(device, stream)` initialises an empty volume from a BDF body
+  with 1–128 glyphs and returns the volume.
+- `FontBank.open(device)` returns the newest durably committed volume.
+- `bank.update(stream)` replaces the encodings named by a BDF body of 1–8
+  glyphs, keeping every other encoding. The patch follows `load()`'s format and
+  stream conventions. On return the new version is durable; a rejected, empty,
+  oversized or unknown-encoding patch raises `FontError` and writes no page.
+- `bank.view()` pins the generation visible at call time and returns a view
+  with `view.render(text, width, height, baseline)` and `view.close()`. Rendering
+  matches `render()`. At most two views may be open; an older view keeps its
+  original pixels across later updates.
+
+The device exposes 144 pages (`device.read_page(i)` / `device.write_page(i,
+data)`), each holding 1,024 bytes; unwritten pages read `b''`. Updates write new
+record pages and then a complete checksummed directory into the slot that is not
+live, so a power loss in the middle of an update leaves either the previous
+generation or the new one — never a mixture. Recovery reopens the surviving
+generation and retries continue cleanly. Opening a healthy volume and creating
+its first view reads at most two pages; rendering a view reads at most one page
+per distinct glyph. An update writes one page per replaced glyph plus one
+commit page, and page reuse keeps updates running past the device's 144 pages.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
