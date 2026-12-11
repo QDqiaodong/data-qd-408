@@ -33,6 +33,37 @@ its first view reads at most two pages; rendering a view reads at most one page
 per distinct glyph. An update writes one page per replaced glyph plus one
 commit page, and page reuse keeps updates running past the device's 144 pages.
 
+## Continuous panel frames
+
+`bdf.PanelReceiver(width, height, display)` reads a stream of `PFR1` frames and
+drives an exclusive monochrome display. `width` is a multiple of 8 in 8–1024
+and `height` is 1–128; the device starts fully off. Each frame is
+`PFR1` plus three little-endian u32 fields (body length, frame id, base frame
+id), the run-length body and a little-endian CRC-32 over header and body. Each
+body byte is one same-row segment: bit 7 is the pixel value and the low seven
+bits encode length minus one (1–128); segments never cross a row and fill the
+whole panel. A zero base means a full frame; otherwise the body is a per-pixel
+XOR diff against one of the two most recently accepted frame ids.
+
+`receiver.feed(stream, row_limit)` consumes exactly one frame (streams may
+short-read; an empty read is EOF) and returns `(frame_id, status)`. It compares
+the composed target with the last committed device image row by row: no changed
+row gives `"unchanged"` with no device call; more changed rows than
+`row_limit` (0–`height`) gives `"deferred"` with no device call; otherwise it
+calls `display.begin(frame_id)`, `display.stage(row, packed)` once per changed
+row (packed bytes use the MSB of each byte for the leftmost pixel) and
+`display.commit()`, returning `"shown"`. A `BlockingIOError` from any device
+call returns `"busy"`; after a successful `begin`, an unfinished transaction is
+always undone with `display.abort()` before `feed` returns. Only a successful
+`commit` changes the tracked visible picture. Every fully legal frame is kept as
+a reference even when its refresh is deferred or busy, and rejected frames
+(`FontError("frame")` for framing/truncation/CRC/segment faults,
+`FontError("base")` for frame-id or base-reference faults) change neither the
+reference ring nor the visible picture; a complete rejected frame is fully
+drained so the stream is at the next frame start. Streaming decode and three
+retained packed grids keep the 1024×128 receiver's tracemalloc peak increment
+under 80 KiB.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py

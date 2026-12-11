@@ -700,3 +700,232 @@ class _VolumeView:
         if not self._closed:
             self._closed = True
             self._bank._release(self)
+
+
+# Continuous PFR1 panel receiver --------------------------------------------
+#
+# A PFR1 frame is a 16-byte header (magic ``PFR1`` plus three little-endian
+# u32: body length, frame id, base frame id), the run-length body, and a
+# little-endian CRC-32 over header and body.  Each body byte is one segment:
+# bit 7 is the pixel value and bits 0..6 encode length minus one (1..128).
+# Segments stay inside one row and together fill the whole panel.
+#
+# The receiver keeps the packed image currently committed to the display and
+# the packed images of the two most recently *accepted* frames.  A frame is
+# accepted as soon as it is fully and legally received, whether or not the
+# refresh is unchanged, deferred by the row quota or reported busy: later
+# differential frames may therefore reference it even when it never reached the
+# device.  Bodies are decoded streaming so no body-sized buffer is retained.
+
+_PANEL_MAGIC = b'PFR1'
+_PANEL_HEADER = struct.Struct('<4sIII')
+_PANEL_CRC = struct.Struct('<I')
+_PANEL_BODY_MIN = 1
+_PANEL_BODY_MAX = 131072
+_PANEL_WIDTH_MIN = 8
+_PANEL_WIDTH_MAX = 1024
+_PANEL_HEIGHT_MIN = 1
+_PANEL_HEIGHT_MAX = 128
+_PANEL_READ_CHUNK = 2048
+
+
+class PanelReceiver:
+    """Receive consecutive ``PFR1`` frames and drive an exclusive display.
+
+    ``width`` is a multiple of 8 in 8..1024, ``height`` in 1..128.  The
+    display starts fully off and is owned exclusively by this receiver.
+    """
+
+    def __init__(self, width, height, display):
+        if (type(width) is not int or type(height) is not int
+                or not _PANEL_WIDTH_MIN <= width <= _PANEL_WIDTH_MAX
+                or width % 8 != 0
+                or not _PANEL_HEIGHT_MIN <= height <= _PANEL_HEIGHT_MAX):
+            raise FontError('invalid panel dimensions')
+        self._width = width
+        self._height = height
+        self._stride = width // 8
+        self._frame_bytes = height * self._stride
+        self._display = display
+        # Packed rows use the MSB of each byte as the leftmost pixel.
+        # ``_vis`` mirrors the last successfully committed device image;
+        # ``_ring`` is the ordered (frame_id, grid) list of the at most two
+        # most recently accepted frames, oldest first; ``_work`` is the scratch
+        # grid used while decoding the current frame and is never one of the
+        # retained grids.
+        self._vis = bytearray(self._frame_bytes)
+        self._work = bytearray(self._frame_bytes)
+        self._ring = []
+        self._last_id = 0
+
+    @staticmethod
+    def _read_exact(stream, size):
+        """Read exactly ``size`` bytes through possibly short ``read(n)``."""
+        data = bytearray()
+        while len(data) < size:
+            chunk = stream.read(size - len(data))
+            if not chunk:
+                raise FontError('frame')
+            data.extend(chunk)
+        return bytes(data)
+
+    def _decode_body(self, stream, body_len, crc, work):
+        """Stream one body, update ``crc`` and decode segments into ``work``.
+
+        Returns ``(crc, malformed, row, col)``.  All body bytes are consumed
+        even after a segment error so the stream stays at the next frame.
+        """
+        width = self._width
+        height = self._height
+        stride = self._stride
+        row = 0
+        col = 0
+        malformed = False
+        remaining = body_len
+        while remaining > 0:
+            piece = stream.read(min(_PANEL_READ_CHUNK, remaining))
+            if not piece:
+                raise FontError('frame')
+            crc = zlib.crc32(piece, crc)
+            for descriptor in piece:
+                length = (descriptor & 0x7F) + 1
+                value = descriptor >> 7
+                if row >= height or col + length > width:
+                    # A segment crosses a row boundary or runs past the panel.
+                    malformed = True
+                    continue
+                offset = row * stride
+                end = col + length
+                # Fill the run as contiguous bit masks over the packed bytes;
+                # bit 7 of each byte is the leftmost pixel of that byte.
+                first_byte = col >> 3
+                last_byte = (end - 1) >> 3
+                for byte_index in range(first_byte, last_byte + 1):
+                    first_col = max(col, byte_index << 3)
+                    last_col = min(end, (byte_index << 3) + 8) - 1
+                    high_bit = 7 - (first_col & 7)
+                    low_bit = 7 - (last_col & 7)
+                    mask = (((1 << (high_bit + 1)) - 1)
+                            & ~((1 << low_bit) - 1))
+                    target = offset + byte_index
+                    if value:
+                        work[target] |= mask
+                    else:
+                        work[target] &= ~mask
+                col = end
+                if col == width:
+                    row += 1
+                    col = 0
+            remaining -= len(piece)
+        return crc & 0xFFFFFFFF, malformed, row, col
+
+    def _refresh(self, frame_id, work, changed):
+        """Stage exactly the changed rows and commit.
+
+        A ``BlockingIOError`` from any device call is reported as ``busy``;
+        after a successful ``begin`` the transaction is always undone with
+        ``abort`` on an unsuccessful exit.
+        """
+        display = self._display
+        stride = self._stride
+        try:
+            display.begin(frame_id)
+        except BlockingIOError:
+            # A failed begin leaves no transaction behind.
+            return 'busy'
+        try:
+            for row in changed:
+                offset = row * stride
+                packed = bytes(work[offset:offset + stride])
+                display.stage(row, packed)
+            display.commit()
+        except BlockingIOError:
+            display.abort()
+            return 'busy'
+        except BaseException:
+            display.abort()
+            raise
+        return 'shown'
+
+    def _accept(self, frame_id, work, shown):
+        """Record an accepted frame in the two-slot reference ring."""
+        self._last_id = frame_id
+        self._ring.append((frame_id, work))
+        if len(self._ring) > 2:
+            _, retired = self._ring.pop(0)
+            # The evicted grid becomes the next decode scratch.
+            self._work = retired
+        elif self._work is work:
+            # The scratch grid is now a retained reference; allocate a fresh
+            # one so decoding the next frame cannot overwrite a reference.
+            self._work = bytearray(self._frame_bytes)
+        if shown:
+            self._vis[:] = work
+
+    def feed(self, stream, row_limit):
+        """Receive one PFR1 frame and return ``(frame_id, status)``.
+
+        Status is one of ``"unchanged"``, ``"deferred"``, ``"shown"`` or
+        ``"busy"``.  Protocol framing/CRC/segment faults raise
+        ``FontError("frame")``; frame-id or base-reference faults raise
+        ``FontError("base")``.
+        """
+        if (type(row_limit) is not int
+                or not 0 <= row_limit <= self._height):
+            raise FontError('invalid row limit')
+
+        header = self._read_exact(stream, _PANEL_HEADER.size)
+        magic, body_len, frame_id, base_id = _PANEL_HEADER.unpack(header)
+        if (magic != _PANEL_MAGIC
+                or not _PANEL_BODY_MIN <= body_len <= _PANEL_BODY_MAX):
+            raise FontError('frame')
+
+        work = self._work
+        crc = zlib.crc32(header)
+        crc_value, malformed, row, col = self._decode_body(
+            stream, body_len, crc, work)
+
+        crc_field = self._read_exact(stream, _PANEL_CRC.size)
+        if _PANEL_CRC.unpack(crc_field)[0] != crc_value:
+            raise FontError('frame')
+        if malformed or row != self._height or col != 0:
+            raise FontError('frame')
+
+        # Structural validity is established before any semantic rejection,
+        # and rejected frames never touch the reference ring or visible grid.
+        if frame_id <= self._last_id:
+            raise FontError('base')
+        base_grid = None
+        if base_id != 0:
+            for referenced_id, grid in self._ring:
+                if referenced_id == base_id:
+                    base_grid = grid
+                    break
+            if base_grid is None:
+                raise FontError('base')
+
+        if base_grid is not None:
+            for index in range(self._frame_bytes):
+                work[index] ^= base_grid[index]
+
+        changed = []
+        vis = self._vis
+        stride = self._stride
+        for r in range(self._height):
+            offset = r * stride
+            for index in range(stride):
+                if work[offset + index] != vis[offset + index]:
+                    changed.append(r)
+                    break
+
+        if not changed:
+            status = 'unchanged'
+        elif len(changed) > row_limit:
+            status = 'deferred'
+        else:
+            status = self._refresh(frame_id, work, changed)
+
+        # Every fully legal frame is referenceable from the next feeds, even
+        # when its refresh was deferred or the device reported busy.
+        self._accept(frame_id, work, status == 'shown')
+        return frame_id, status
