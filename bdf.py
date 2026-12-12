@@ -530,14 +530,24 @@ class FontBank:
     encodings named by a small BDF body and commits them durably.
     """
 
-    def __init__(self, device, generation, active_slot, entries):
+    def __init__(self, device, generation, active_slot, entries, glyphs=None):
         self._device = device
         self._generation = generation
         self._active_slot = active_slot
         self._entries = entries
+        # In-memory copy of the currently committed glyphs.  A migration
+        # snapshots this under ``_lock`` and then writes the target without
+        # holding the lock, so a source update can still commit while a target
+        # page write is in flight and the pages it freed cannot be read back
+        # out from under the migration.
+        self._glyphs = dict(glyphs) if glyphs is not None else {}
         self._lock = threading.RLock()
         self._update_lock = threading.Lock()
         self._views = set()
+        # Only one background move per source volume at a time.
+        self._active_move = None
+        # Set once a move has durably redirected this bank to its target.
+        self._switched = False
 
     # -- construction -----------------------------------------------------
 
@@ -559,7 +569,7 @@ class FontBank:
         # Scrub any stale directory in the other slot so a reused device cannot
         # resurrect an older generation.
         device.write_page(1, empty)
-        return cls(device, 1, 0, entries)
+        return cls(device, 1, 0, entries, font)
 
     @classmethod
     def open(cls, device):
@@ -622,6 +632,7 @@ class FontBank:
             self._entries = updated
             self._generation = new_generation
             self._active_slot = target
+            self._glyphs.update(patch)
 
     def _free_pages(self, current):
         with self._lock:
@@ -645,6 +656,170 @@ class FontBank:
     def _release(self, view):
         with self._lock:
             self._views.discard(view)
+
+    # -- medium migration -------------------------------------------------
+
+    def _snapshot_glyphs(self):
+        """Return every committed glyph, loading lazily-cached ones once.
+
+        The fills happen under ``_lock``; every page read is on a page that the
+        live directory currently references, so it cannot be reused underneath
+        the read.  The returned map is independent of later updates.
+        """
+        with self._lock:
+            missing = [code for code in self._entries if code not in self._glyphs]
+            for code in missing:
+                page = self._entries[code]
+                found_code, entry = _unpack_record(self._device.read_page(page))
+                if found_code != code:
+                    raise _VolumeError('record does not match its directory')
+                self._glyphs[code] = entry
+            return dict(self._glyphs)
+
+    def prepare_move(self, target):
+        """Prepare ``target`` in the background; return a migration handle."""
+        move = _VolumeMove(self, target)
+        with self._lock:
+            if self._active_move is not None:
+                raise FontError('a volume migration is already in progress')
+            # Reserve the single migration slot before touching the target so
+            # concurrent preparation attempts cannot both register.
+            self._active_move = move
+        try:
+            # A target carrying a durably published volume is never a migration
+            # destination: cold ``open`` must keep treating it as published, and
+            # a brand new target (or one holding only torn staging pages) has no
+            # valid directory.  At most two reads, and none on the source.
+            published = False
+            for slot in (0, 1):
+                try:
+                    _unpack_directory(target.read_page(slot))
+                except _VolumeError:
+                    continue
+                published = True
+                break
+            if published:
+                raise FontError('target medium already holds a font volume')
+            move.refresh()
+        except BaseException:
+            self._clear_move(move)
+            raise
+        return move
+
+    def _clear_move(self, move):
+        with self._lock:
+            if self._active_move is move:
+                self._active_move = None
+
+    @classmethod
+    def recover_move(cls, source, target):
+        """Reconstruct where a volume lives after a process loss.
+
+        The decision uses only the two media: the target is authoritative once
+        it holds a durably published directory; otherwise the source remains
+        the live volume and the target may be prepared again.
+        """
+        published = False
+        for slot in (0, 1):
+            try:
+                _unpack_directory(target.read_page(slot))
+            except _VolumeError:
+                continue
+            published = True
+            break
+        if published:
+            return 'target', cls.open(target)
+        return 'source', cls.open(source)
+
+
+class _VolumeMove:
+    """Background copy of one committed volume onto a second 144-page device.
+
+    Preparation only ever writes record pages on the target: no directory is
+    published until ``cutover``, so the target never looks like a finished
+    volume to :meth:`FontBank.open`.  Each preparation call writes no more
+    target pages than the source has glyphs.  Migration calls serialize on
+    ``_op_lock``; the lock is not held while target pages are written, so
+    source patches and reads stay concurrent with preparation.
+    """
+
+    def __init__(self, bank, target):
+        self._bank = bank
+        self._target = target
+        self._codes = sorted(bank._entries)
+        self._op_lock = threading.Lock()
+        self._switched = False
+        self._prepared = {}
+
+    def _target_page(self, rank):
+        # Stable per-code placement: a re-preparation overwrites the same page
+        # in place instead of allocating fresh target pages.
+        return _SLOT_FIRST + rank
+
+    def refresh(self):
+        """Top the target up with every glyph the source can confirm now."""
+        if self._switched:
+            raise FontError('volume migration has already switched media')
+        with self._op_lock:
+            font = self._bank._snapshot_glyphs()
+            writes = 0
+            budget = len(self._codes)
+            for rank, code in enumerate(self._codes):
+                entry = font[code]
+                if self._prepared.get(code) == entry:
+                    continue
+                if writes >= budget:
+                    break
+                self._target.write_page(self._target_page(rank),
+                                        _pack_record(code, entry))
+                writes += 1
+                self._prepared[code] = entry
+
+    def cutover(self):
+        """Retire the source medium once the target is current and unused."""
+        if self._switched:
+            return 'switched'
+        bank = self._bank
+        with self._op_lock:
+            # Exclusive of source patches: a patch either fully commits before
+            # the switch is examined or runs entirely against the target after
+            # it.  ``_lock`` then makes the in-use check and the publishing
+            # writes atomic against new views, and serializes with refresh's
+            # snapshot.  Total cutover I/O is target writes only, never reads.
+            with bank._update_lock, bank._lock:
+                if bank._views:
+                    return 'in-use'
+                font = bank._snapshot_glyphs()
+                differing = 0
+                for code in self._codes:
+                    if self._prepared.get(code) != font[code]:
+                        differing += 1
+                if differing > 8:
+                    return 'catchup'
+
+                entries = {}
+                for rank, code in enumerate(self._codes):
+                    entries[code] = self._target_page(rank)
+                    if self._prepared.get(code) != font[code]:
+                        self._target.write_page(
+                            self._target_page(rank),
+                            _pack_record(code, font[code]))
+                # Publishing the directory is the one durable point of switch:
+                # a torn page fails its checksum, so recovery keeps the source
+                # until this write succeeds as a whole page.
+                self._target.write_page(
+                    0, _pack_directory(bank._generation, entries))
+                self._target.write_page(
+                    1, _pack_directory(0, {}))
+
+                bank._device = self._target
+                bank._entries = entries
+                bank._active_slot = 0
+                bank._glyphs = dict(font)
+                bank._switched = True
+                bank._active_move = None
+                self._switched = True
+                return 'switched'
 
 
 class _VolumeView:

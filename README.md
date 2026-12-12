@@ -33,6 +33,42 @@ its first view reads at most two pages; rendering a view reads at most one page
 per distinct glyph. An update writes one page per replaced glyph plus one
 commit page, and page reuse keeps updates running past the device's 144 pages.
 
+### Moving a live volume onto a replacement medium
+
+When the storage medium itself is replaced, the font is copied onto a second
+144-page device in the background while the source keeps serving patches.
+
+- `bank.prepare_move(target)` validates that the target does not already hold a
+  published volume (a fresh target is empty), starts the background preparation
+  and returns a migration handle. Only one move per source volume exists at a
+  time. Preparation writes record pages only, never a directory, so the target
+  cannot be mistaken for a published volume by `FontBank.open`.
+- `move.refresh()` may be called repeatedly to top the target up. Each
+  preparation call (`prepare_move` or `refresh`) writes at most as many target
+  pages as the source has glyphs; on return the target holds a full set of
+  glyph records. Preparation does not block the source: while any target page
+  write is still in flight, source patches commit normally and views render.
+  Migration calls serialize among themselves and run concurrently with source
+  patches and reads.
+- `move.cutover()` returns `"in-use"` without page I/O while a source view is
+  open. With no views it compares prepared and current glyphs by metrics and
+  bitmap (a patch that restores an old value is not a difference); more than
+  eight differing encodings returns `"catchup"`, again with no page I/O, and a
+  `refresh()` plus retry follows. Otherwise it writes the at most eight stale
+  records and publishes the directory, returns `"switched"`, and the bank now
+  reads and patches through the target in the existing volume format, including
+  every patch confirmed before the switch. A later call still returns
+  `"switched"` with no I/O. One cutover performs at most twenty page accesses
+  across both media; a patch interleaved with a switch takes effect as one whole
+  update and no normally-returned patch is lost.
+- After a process loss, `FontBank.recover_move(source, target)` returns
+  `(location, bank)` using only the two media: `"source"` while the switch was
+  not durably published (the same target may then be prepared again), or
+  `"target"` once it was. The recovered volume keeps every patch confirmed
+  before the loss; a torn target write that persisted only a short prefix fails
+  its checksum and never looks published.
+
+
 ## Continuous panel frames
 
 `bdf.PanelReceiver(width, height, display)` reads a stream of `PFR1` frames and
