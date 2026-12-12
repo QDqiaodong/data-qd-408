@@ -101,6 +101,51 @@ have degraded.
   `align` after a cold open at most twenty-four. Opening, reading and aligning
   never write the medium.
 
+## Physical scan-line wiring
+
+`bdf.ScanWiring(lines)` reconstructs which physical scan line is wired to
+which logical panel row when the harness connector has been re-pinned.
+`lines` is the common count of physical and logical rows (2–32), each indexed
+from 0; the truth is always one permutation, initially unknown.
+
+- `wiring.ingest(stream)` consumes one `SWR1` batch from a short-read-tolerant
+  stream (only `read(n)` is offered; an empty read ends the data). A batch is
+  the magic `SWR1`, a little-endian u32 record count (1–131072), that many
+  12-byte records and a trailing little-endian CRC-32 over the magic, count
+  and every record (matching `zlib.crc32`). Each record holds three u32
+  bitmaps, bit 0 being row 0: the lit logical rows, the physical rows actually
+  sampled, and the sampled rows that read back lit. Out-of-range bits are
+  illegal and the third bitmap must be contained in the second. A sampled
+  physical row that reads lit must be wired to a lit logical row; one that
+  reads dark must be wired to an unlit logical row; rows never sampled are
+  unconstrained. The same physical row keeps one logical row across every
+  accepted batch.
+- A bad magic, count, truncation, bitmap or CRC raises
+  `FontError("scan")` and changes no accumulated evidence. When the magic and
+  count are legal and the full byte count is present, the whole batch is
+  drained even when a record or the CRC is invalid, so the stream stops at the
+  start of the next batch.
+- `wiring.candidates()` returns, in physical-row order, a tuple of bitmaps of
+  the logical rows each physical row may take. A bit is set only when a
+  complete permutation consistent with all accepted batches uses that pair;
+  when no complete wiring remains the result is `None`.
+- `wiring.plan(rows, patterns)` chooses the next test frames for 1–`lines`
+  distinct physical rows. `patterns` gives 1–12 distinct, nonzero logical-row
+  bitmaps in frame order; the technician probes each named physical row once
+  per chosen frame. A frame set qualifies when, for every named row, the row's
+  own on/off sequence across those frames is unique among its still-possible
+  logical rows. The return value is the ascending tuple of zero-based frame
+  indices, minimising the frame count and then the tuple lexicographically.
+  Rows already pinned return an empty tuple; when a wiring exists but no
+  offered frame set can finish the job the result is `None`; with no complete
+  wiring the call raises `FontError("wiring")`. Bad constructor or plan
+  arguments raise `FontError`.
+- Evidence is kept only as one candidate bitmap per physical row, so the
+  retained state is independent of batch size and batch count (at least 64
+  batches are supported). From construction through the last operation the
+  `tracemalloc` heap-peak increment stays at or below 96 KiB, including a plan
+  query over a fresh 32-line instance with all wirings still possible.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py

@@ -1326,3 +1326,340 @@ class PanelArchive:
             if differences(dx, dy) + unknown <= tolerance:
                 return ('aligned', (dx, dy))
         return ('uncertain', None)
+
+
+# Physical-to-logical scan-line wiring --------------------------------------
+#
+# An SWR1 batch is the magic ``SWR1``, a little-endian u32 record count, that
+# many 12-byte records (three u32 bitmaps) and a trailing little-endian
+# CRC-32 over everything before it.  Each record pairs the lit logical rows of
+# one test frame with the physical rows actually sampled, marking which of the
+# sampled rows read back lit.  A fixed physical-to-logical permutation must
+# explain every accepted record: a sampled row reads lit exactly when its
+# logical row was lit, while rows the probe never reached are unconstrained.
+# Only the per-physical-row masks of still-possible logical rows are retained,
+# so evidence from arbitrarily many batches stays within a fixed footprint.
+
+_SCAN_MAGIC = b'SWR1'
+_SCAN_HEADER = struct.Struct('<4sI')
+_SCAN_RECORD = struct.Struct('<III')
+_SCAN_CRC = struct.Struct('<I')
+_SCAN_RECORDS_MIN = 1
+_SCAN_RECORDS_MAX = 131072
+_SCAN_PATTERNS_MIN = 1
+_SCAN_PATTERNS_MAX = 12
+
+
+class _ScanError(FontError):
+    """A malformed SWR1 batch; callers only ever see ``FontError``."""
+
+    def __init__(self):
+        super().__init__('scan')
+
+
+def _scan_read(stream, size):
+    """Read exactly ``size`` bytes through possibly short ``read(n)``."""
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.read(size - len(data))
+        if not isinstance(chunk, (bytes, bytearray)) or len(chunk) > size - len(data):
+            raise _ScanError()
+        if not chunk:
+            raise _ScanError()
+        data.extend(chunk)
+    return bytes(data)
+
+
+class ScanWiring:
+    """Narrow the physical-to-logical scan-line permutation from SWR1 batches.
+
+    ``lines`` is the common count of physical and logical rows (2..32).  Each
+    accepted batch tightens the set of logical rows each physical row may be
+    wired to; rejected batches leave all accumulated evidence untouched and the
+    stream positioned at the start of the next batch.
+    """
+
+    def __init__(self, lines):
+        if type(lines) is not int or not 2 <= lines <= 32:
+            raise FontError('invalid scan line count')
+        self._lines = lines
+        self._full = (1 << lines) - 1
+        # Possible logical-row bitmap per physical row; zero marks "no
+        # surviving assignment" once the evidence becomes contradictory.
+        self._possible = [self._full] * lines
+
+    # -- batch ingestion ---------------------------------------------------
+
+    def ingest(self, stream):
+        """Validate and absorb one SWR1 batch; return its record count."""
+        valid = self._full
+        # A truncated read raises at once: no batch boundary exists to land on.
+        header = _scan_read(stream, _SCAN_HEADER.size)
+        magic, count = _SCAN_HEADER.unpack(header)
+        if magic != _SCAN_MAGIC or not _SCAN_RECORDS_MIN <= count <= _SCAN_RECORDS_MAX:
+            raise _ScanError()
+        checksum = zlib.crc32(header)
+
+        # Local candidate masks; they replace the live evidence only after the
+        # whole batch has been drained and validated, so a rejection leaves the
+        # stream on the next batch start and all earlier evidence untouched.
+        possible = list(self._possible)
+        malformed = False
+        for _ in range(count):
+            record = _scan_read(stream, _SCAN_RECORD.size)
+            checksum = zlib.crc32(record, checksum)
+            lit, sampled, bright = _SCAN_RECORD.unpack(record)
+            if (lit & ~valid or sampled & ~valid or bright & ~valid
+                    or bright & ~sampled):
+                malformed = True
+                continue
+            if malformed:
+                continue
+            dark = sampled & ~bright
+            for row in self._set_bits(bright):
+                possible[row] &= lit
+            for row in self._set_bits(dark):
+                possible[row] &= valid ^ lit
+
+        crc_field = _SCAN_CRC.unpack(_scan_read(stream, _SCAN_CRC.size))[0]
+        if malformed or crc_field != checksum & 0xFFFFFFFF:
+            raise _ScanError()
+
+        self._possible = possible
+        return count
+
+    @staticmethod
+    def _set_bits(bitmap):
+        while bitmap:
+            low = bitmap & -bitmap
+            yield low.bit_length() - 1
+            bitmap ^= low
+
+    # -- candidate queries -------------------------------------------------
+
+    def _survivors(self):
+        """Per-physical-row candidate masks plus the matching check.
+
+        A logical row stays listed for a physical row only when a complete
+        permutation consistent with every accepted batch uses the pair.  A
+        maximum bipartite matching decides feasibility; an edge belongs to
+        some perfect matching exactly when it is the matched edge or lies on
+        an alternating cycle, detected through equal strong components in the
+        matching-oriented digraph (unmatched edges physical->logical, matched
+        edges logical->physical).  All graph state is compact integer arrays
+        (bitmask adjacency) so the working set stays a few KiB.  Returns
+        ``(survivor_masks, feasible)``; masks are all zero without a wiring.
+        """
+        possible = self._possible
+        lines = self._lines
+        if any(mask == 0 for mask in possible):
+            return [0] * lines, False
+
+        size = 2 * lines
+        # Bitmask adjacency: each graph vertex keeps its neighbours as one int.
+        adjacency = [0] * size
+        # Kuhn augmenting-path matching, physical rows on the left.
+        match_logical = [-1] * lines       # physical -> matched logical
+        match_physical = [-1] * lines      # logical -> matched physical
+        seen = [0] * lines                 # mark timestamp per augmentation
+
+        def augment(physical, mark):
+            options = possible[physical]
+            while options:
+                low = options & -options
+                options ^= low
+                logical = low.bit_length() - 1
+                if seen[logical] == mark:
+                    continue
+                seen[logical] = mark
+                owner = match_physical[logical]
+                if owner < 0 or augment(owner, mark):
+                    match_physical[logical] = physical
+                    match_logical[physical] = logical
+                    return True
+            return False
+
+        for physical in range(lines):
+            if not augment(physical, physical + 1):
+                return [0] * lines, False
+
+        # Unmatched edges run physical -> logical; matched ones logical ->
+        # physical.  An unmatched edge whose ends share a strong component
+        # closes an alternating cycle and therefore belongs to some perfect
+        # matching.  ``work`` is shared across all SCC bookkeeping arrays.
+        for physical in range(lines):
+            matched = match_logical[physical]
+            options = possible[physical]
+            while options:
+                low = options & -options
+                options ^= low
+                logical = low.bit_length() - 1
+                if logical == matched:
+                    adjacency[lines + logical] |= 1 << physical
+                else:
+                    adjacency[physical] |= 1 << (lines + logical)
+
+        work = [0] * (3 * size)
+        index_stamp = work[0:size]
+        lowlink = work[size:2 * size]
+        components = work[2 * size:3 * size]
+        for slot in range(size):
+            index_stamp[slot] = -1
+            components[slot] = -1
+        on_stack = bytearray(size)
+        stack = []
+        counter = 0
+
+        def strong_connect(vertex):
+            nonlocal counter
+            index_stamp[vertex] = lowlink[vertex] = counter
+            counter += 1
+            stack.append(vertex)
+            on_stack[vertex] = 1
+            neighbours = adjacency[vertex]
+            while neighbours:
+                low = neighbours & -neighbours
+                neighbours ^= low
+                neighbour = low.bit_length() - 1
+                if index_stamp[neighbour] < 0:
+                    strong_connect(neighbour)
+                    if lowlink[neighbour] < lowlink[vertex]:
+                        lowlink[vertex] = lowlink[neighbour]
+                elif on_stack[neighbour] and index_stamp[neighbour] < lowlink[vertex]:
+                    lowlink[vertex] = index_stamp[neighbour]
+            if lowlink[vertex] == index_stamp[vertex]:
+                component = index_stamp[vertex]
+                while True:
+                    member = stack.pop()
+                    on_stack[member] = 0
+                    components[member] = component
+                    if member == vertex:
+                        break
+
+        for vertex in range(size):
+            if index_stamp[vertex] < 0:
+                strong_connect(vertex)
+
+        survivors = [0] * lines
+        for physical in range(lines):
+            mask = possible[physical]
+            row_component = components[physical]
+            kept = 0
+            while mask:
+                low = mask & -mask
+                mask ^= low
+                logical = low.bit_length() - 1
+                if (match_logical[physical] == logical
+                        or row_component == components[lines + logical]):
+                    kept |= low
+            survivors[physical] = kept
+        return survivors, True
+
+    def candidates(self):
+        """Possible logical-row bitmaps in physical-row order, or ``None``."""
+        survivors, feasible = self._survivors()
+        if not feasible:
+            return None
+        return tuple(survivors)
+
+    # -- test-frame planning -----------------------------------------------
+
+    def plan(self, rows, patterns):
+        """Pick the fewest frames that disambiguate the given physical rows."""
+        lines = self._lines
+        if isinstance(rows, (str, bytes, bytearray)):
+            raise FontError('invalid scan rows')
+        try:
+            chosen_rows = list(rows)
+        except TypeError as error:
+            raise FontError('invalid scan rows') from error
+        if not 1 <= len(chosen_rows) <= lines:
+            raise FontError('invalid scan rows')
+        seen = set()
+        for row in chosen_rows:
+            if type(row) is not int or not 0 <= row < lines or row in seen:
+                raise FontError('invalid scan rows')
+            seen.add(row)
+
+        if isinstance(patterns, (str, bytes, bytearray)):
+            raise FontError('invalid scan patterns')
+        try:
+            frame_patterns = list(patterns)
+        except TypeError as error:
+            raise FontError('invalid scan patterns') from error
+        if not _SCAN_PATTERNS_MIN <= len(frame_patterns) <= _SCAN_PATTERNS_MAX:
+            raise FontError('invalid scan patterns')
+        seen_patterns = set()
+        full = self._full
+        # Compact per-logical-row signature: bit k is set when frame k lights
+        # the logical row.  A frame subset projects each signature onto the
+        # chosen positions; the probe identifies the wiring only while every
+        # candidate logical row of a physical row yields a distinct projected
+        # signature for that row.
+        signature_by_logical = [0] * lines
+        for index, pattern in enumerate(frame_patterns):
+            if (type(pattern) is not int or pattern == 0
+                    or pattern & ~full or pattern in seen_patterns):
+                raise FontError('invalid scan patterns')
+            seen_patterns.add(pattern)
+            lit = pattern
+            while lit:
+                low = lit & -lit
+                lit ^= low
+                signature_by_logical[low.bit_length() - 1] |= 1 << index
+
+        survivors, feasible = self._survivors()
+        if not feasible:
+            raise FontError('wiring')
+
+        # A row already pinned to one logical row needs no further evidence.
+        targets = [row for row in chosen_rows if survivors[row].bit_count() > 1]
+        if not targets:
+            return ()
+
+        frame_count = len(frame_patterns)
+
+        def distinguishes(selection):
+            # Project each full signature onto the chosen frame positions;
+            # with at most twelve frames every projection is a small int, so
+            # the per-row check needs no tuple or large allocation.
+            projection_mask = 0
+            for index in selection:
+                projection_mask |= 1 << index
+            for row in targets:
+                options = survivors[row]
+                row_seen = 0
+                while options:
+                    low = options & -options
+                    options ^= low
+                    logical = low.bit_length() - 1
+                    signature = signature_by_logical[logical] & projection_mask
+                    bit = 1 << signature
+                    if row_seen & bit:
+                        return False
+                    row_seen |= bit
+            return True
+
+        for size in range(1, frame_count + 1):
+            for selection in self._combinations(frame_count, size):
+                if distinguishes(selection):
+                    return tuple(selection)
+        return None
+
+    @staticmethod
+    def _combinations(count, size):
+        """Yield index tuples of length ``size`` from ``range(count)``."""
+        if size == 0:
+            yield ()
+            return
+        indices = list(range(size))
+        while True:
+            yield tuple(indices)
+            edge = size - 1
+            while edge >= 0 and indices[edge] == count - size + edge:
+                edge -= 1
+            if edge < 0:
+                return
+            indices[edge] += 1
+            for following in range(edge + 1, size):
+                indices[following] = indices[following - 1] + 1
