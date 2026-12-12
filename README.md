@@ -64,6 +64,43 @@ drained so the stream is at the next frame start. Streaming decode and three
 retained packed grids keep the 1024×128 receiver's tracemalloc peak increment
 under 80 KiB.
 
+## Offline panel archive
+
+`bdf.PanelArchive` keeps rendered panel captures on a 770-page medium (1,024
+bytes per page) so they survive restarts and can still be read when some pages
+have degraded.
+
+- `PanelArchive.build(device, width, height, protected, captures)` writes a
+  fresh archive and returns once every page is durable. `width` is a multiple
+  of 8 in 8–1024, `height` is 1–128, and `protected` names 1–32 distinct
+  calibration rows. `captures` holds 1–32 pictures in shooting order; each
+  gives exactly `height` rows as `bytes` (one full packed row, MSB left) or
+  `None` when the camera never obtained that row. Pictures and rows are
+  0-based.
+- `PanelArchive.open(device)` recovers the archive using only page reads and
+  raises `FontError` on an empty medium. `archive.read_rows(capture, rows)`
+  accepts 1–4 distinct row numbers and returns the original byte rows, or
+  `None` for a row the camera never obtained, in request order. A damaged page
+  is never guessed: a damaged non-calibration row reads `None`, while a
+  damaged calibration row is repaired from its duplicate copy.
+- `archive.align(capture, template, radius, tolerance)` compares the capture
+  with a full reference picture (same row encoding) at every integer offset in
+  `-radius..radius` (0–4) horizontally and vertically, positive right/down.
+  Shifted-out reference pixels are dropped and the vacated edge is dark; at
+  most `tolerance` (0–131072) pixels may differ. Calibration rows the camera
+  never obtained, or whose pages are unrecoverable, may each be lit or off
+  independently: they make no shift match or fail, but can leave a single
+  surviving shift unconfirmed. The result is `("aligned", (dx, dy))` when
+  exactly one offset matches every completion, `("mismatch", None)` when no
+  completion matches any offset, and `("uncertain", None)` otherwise. Every
+  invalid argument raises `FontError`.
+- Each capture stores all rows plus a duplicate of the calibration rows, so a
+  short read or bit flip on one page never loses a calibration row. The
+  directory is replicated in pages 0 and 1: a cold reopen reads at most two
+  pages, the first `read_rows` after a cold open at most ten, and the first
+  `align` after a cold open at most twenty-four. Opening, reading and aligning
+  never write the medium.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py

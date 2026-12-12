@@ -929,3 +929,400 @@ class PanelReceiver:
         # when its refresh was deferred or the device reported busy.
         self._accept(frame_id, work, status == 'shown')
         return frame_id, status
+
+
+
+
+# Offline panel archive ------------------------------------------------------
+#
+# The medium has 770 pages of 1,024 bytes.  Each capture owns a main region
+# holding every row and a duplicate region holding only the calibration rows.
+# Within the main region the calibration rows come first, so both the
+# duplicate and a calibration read touch few pages.  A page that short-reads
+# or flips a bit fails its CRC, so a damaged calibration page is recovered
+# from its duplicate without guessing any pixel.
+#
+# A full-size capture (1024x128) with 32 calibration rows needs 19 main pages
+# plus 5 duplicate pages, so 32 captures plus the two directory replicas fill
+# the 770 pages exactly.  The directory records each capture's present-row
+# bitmap, so a cold reopen reads only pages 0 and 1 and never the data pages.
+
+_ARCHIVE_PAGES = 770
+_ARCHIVE_PAGE_SIZE = 1024
+_ARCHIVE_PAYLOAD = _ARCHIVE_PAGE_SIZE - 4
+_ARCHIVE_MAGIC = b'PDA1'
+_ARCHIVE_VERSION = 1
+_ARCHIVE_CAPTURES_MAX = 32
+_ARCHIVE_PROTECTED_MAX = 32
+_ARCHIVE_RADIUS_MAX = 4
+_ARCHIVE_TOLERANCE_MAX = 128 * 1024
+_ARCHIVE_ROWS_MIN = 1
+_ARCHIVE_ROWS_MAX = 4
+_ARCHIVE_BITMAP = 16
+_ARCHIVE_DIR = struct.Struct('>4sBBHHBBH')
+_ARCHIVE_ENTRY = struct.Struct('>H')
+_ARCHIVE_DATA_FIRST = 2
+
+_ARCHIVE_MISSING = object()
+_ARCHIVE_BAD = object()
+
+
+class _ArchivePageError(FontError):
+    """A damaged or inconsistent archive page; never escapes the module."""
+
+
+def _archive_seal(body):
+    if len(body) > _ARCHIVE_PAYLOAD:
+        raise FontError('panel archive page overflow')
+    padded = bytes(body) + bytes(_ARCHIVE_PAYLOAD - len(body))
+    return padded + struct.pack('<I', zlib.crc32(padded) & 0xFFFFFFFF)
+
+
+def _archive_unseal(page):
+    if not isinstance(page, (bytes, bytearray)) or len(page) != _ARCHIVE_PAGE_SIZE:
+        raise _ArchivePageError('invalid archive page')
+    body = bytes(page[:_ARCHIVE_PAYLOAD])
+    if struct.unpack('<I', page[_ARCHIVE_PAYLOAD:])[0] != (zlib.crc32(body) & 0xFFFFFFFF):
+        raise _ArchivePageError('invalid archive page')
+    return body
+
+
+def _archive_is_int(value):
+    return type(value) is int
+
+
+def _archive_check_dimensions(width, height):
+    if (not _archive_is_int(width) or not _archive_is_int(height)
+            or not 8 <= width <= 1024 or width % 8 != 0
+            or not 1 <= height <= 128):
+        raise FontError('invalid panel dimensions')
+
+
+def _archive_check_protected(protected, height):
+    try:
+        rows = list(protected)
+    except TypeError as error:
+        raise FontError('invalid calibration rows') from error
+    if not 1 <= len(rows) <= _ARCHIVE_PROTECTED_MAX:
+        raise FontError('invalid calibration rows')
+    seen = set()
+    for row in rows:
+        if (not _archive_is_int(row) or not 0 <= row < height
+                or row in seen):
+            raise FontError('invalid calibration rows')
+        seen.add(row)
+    return tuple(sorted(rows))
+
+
+def _archive_bitmap(present):
+    bitmap = bytearray(_ARCHIVE_BITMAP)
+    for row in present:
+        bitmap[row >> 3] |= 1 << (7 - (row & 7))
+    return bytes(bitmap)
+
+
+def _archive_has(bitmap, row):
+    return bool(bitmap[row >> 3] & (1 << (7 - (row & 7))))
+
+
+class PanelArchive:
+    """A durable, partial-read-tolerant archive of monochrome panel captures.
+
+    ``build`` lays up to 32 captures on a 770-page medium and durably writes
+    them.  ``open`` recovers the archive using only page reads, and
+    ``read_rows``/``align`` never write the medium.
+    """
+
+    def __init__(self, device, width, height, protected, base, bitmaps, count):
+        self._device = device
+        self._width = width
+        self._height = height
+        self._stride = width // 8
+        self._protected = tuple(protected)
+        self._protected_set = frozenset(protected)
+        self._protected_index = {row: index
+                                 for index, row in enumerate(self._protected)}
+        self._base = tuple(base)
+        self._bitmaps = tuple(bitmaps)
+        self._count = count
+        self._rows_per_page = _ARCHIVE_PAYLOAD // self._stride
+        self._main_pages = (height + self._rows_per_page - 1) // self._rows_per_page
+        self._dup_pages = ((len(self._protected) + self._rows_per_page - 1)
+                           // self._rows_per_page)
+        self._order = list(self._protected) + [
+            row for row in range(height) if row not in self._protected_set]
+        self._position = {row: index for index, row in enumerate(self._order)}
+        self._cache = {}
+
+    # -- construction -----------------------------------------------------
+
+    @classmethod
+    def build(cls, device, width, height, protected, captures):
+        _archive_check_dimensions(width, height)
+        protected = _archive_check_protected(protected, height)
+        try:
+            captures = list(captures)
+        except TypeError as error:
+            raise FontError('invalid captures') from error
+        if not 1 <= len(captures) <= _ARCHIVE_CAPTURES_MAX:
+            raise FontError('invalid capture count')
+        stride = width // 8
+        normalized = []
+        for picture in captures:
+            try:
+                rows = list(picture)
+            except TypeError as error:
+                raise FontError('invalid capture') from error
+            if len(rows) != height:
+                raise FontError('invalid capture height')
+            for row in rows:
+                if row is None:
+                    continue
+                if not isinstance(row, (bytes, bytearray)):
+                    raise FontError('invalid capture row')
+                if len(row) != stride:
+                    raise FontError('invalid capture row width')
+            normalized.append(rows)
+        captures = normalized
+
+        count = len(captures)
+        rows_per_page = _ARCHIVE_PAYLOAD // stride
+        main_pages = (height + rows_per_page - 1) // rows_per_page
+        dup_pages = (len(protected) + rows_per_page - 1) // rows_per_page
+        block = main_pages + dup_pages
+        if _ARCHIVE_DATA_FIRST + count * block > _ARCHIVE_PAGES:
+            raise FontError('panel archive is full')
+
+        protected_set = frozenset(protected)
+        order = list(protected) + [row for row in range(height)
+                                   if row not in protected_set]
+        bases = []
+        bitmaps = []
+        page = _ARCHIVE_DATA_FIRST
+        for rows in captures:
+            bases.append(page)
+            present = {row for row in range(height) if rows[row] is not None}
+            bitmaps.append(_archive_bitmap(present))
+            main = [bytearray(_ARCHIVE_PAYLOAD) for _ in range(main_pages)]
+            for position, row in enumerate(order):
+                value = rows[row]
+                if value is None:
+                    continue
+                offset = (position % rows_per_page) * stride
+                main[position // rows_per_page][offset:offset + stride] = value
+            for index, body in enumerate(main):
+                device.write_page(page + index, _archive_seal(body))
+            duplicate = [bytearray(_ARCHIVE_PAYLOAD) for _ in range(dup_pages)]
+            for position, row in enumerate(protected):
+                value = rows[row]
+                if value is None:
+                    continue
+                offset = (position % rows_per_page) * stride
+                duplicate[position // rows_per_page][offset:offset + stride] = value
+            for index, body in enumerate(duplicate):
+                device.write_page(page + main_pages + index,
+                                  _archive_seal(body))
+            page += block
+
+        directory = cls._pack_directory(width, height, protected, bases, bitmaps)
+        # Data pages are durable before any directory pointer names them.
+        device.write_page(0, directory)
+        device.write_page(1, directory)
+        return cls(device, width, height, protected, bases, bitmaps, count)
+
+    @staticmethod
+    def _pack_directory(width, height, protected, bases, bitmaps):
+        body = _ARCHIVE_DIR.pack(_ARCHIVE_MAGIC, _ARCHIVE_VERSION, 0,
+                                 width, height, len(bases), len(protected), 0)
+        body += bytes(protected)
+        for base, bitmap in zip(bases, bitmaps):
+            body += _ARCHIVE_ENTRY.pack(base) + bitmap
+        return _archive_seal(body)
+
+    @classmethod
+    def open(cls, device):
+        for page in (0, 1):
+            try:
+                body = _archive_unseal(device.read_page(page))
+            except Exception:
+                continue
+            try:
+                return cls(device, *cls._parse_directory(body))
+            except (FontError, struct.error, ValueError):
+                continue
+        raise FontError('no panel archive')
+
+    @staticmethod
+    def _parse_directory(body):
+        if len(body) < _ARCHIVE_DIR.size:
+            raise _ArchivePageError('invalid archive directory')
+        (magic, version, flags, width, height, count, protected_count,
+         reserved) = _ARCHIVE_DIR.unpack_from(body)
+        if (magic != _ARCHIVE_MAGIC or version != _ARCHIVE_VERSION
+                or flags != 0 or reserved != 0):
+            raise _ArchivePageError('invalid archive directory')
+        _archive_check_dimensions(width, height)
+        if not 1 <= count <= _ARCHIVE_CAPTURES_MAX:
+            raise _ArchivePageError('invalid archive directory')
+        if not 1 <= protected_count <= _ARCHIVE_PROTECTED_MAX:
+            raise _ArchivePageError('invalid archive directory')
+        at = _ARCHIVE_DIR.size
+        span = protected_count + (_ARCHIVE_ENTRY.size + _ARCHIVE_BITMAP) * count
+        if at + span > _ARCHIVE_PAYLOAD:
+            raise _ArchivePageError('invalid archive directory')
+        protected = _archive_check_protected(body[at:at + protected_count],
+                                             height)
+        at += protected_count
+        stride = width // 8
+        rows_per_page = _ARCHIVE_PAYLOAD // stride
+        main_pages = (height + rows_per_page - 1) // rows_per_page
+        dup_pages = (protected_count + rows_per_page - 1) // rows_per_page
+        block = main_pages + dup_pages
+        bases = []
+        bitmaps = []
+        expected = _ARCHIVE_DATA_FIRST
+        for _ in range(count):
+            base, = _ARCHIVE_ENTRY.unpack_from(body, at)
+            bitmap = bytes(body[at + _ARCHIVE_ENTRY.size:
+                                at + _ARCHIVE_ENTRY.size + _ARCHIVE_BITMAP])
+            at += _ARCHIVE_ENTRY.size + _ARCHIVE_BITMAP
+            if base != expected or base + block > _ARCHIVE_PAGES:
+                raise _ArchivePageError('invalid archive directory')
+            for row in range(height, _ARCHIVE_BITMAP * 8):
+                if _archive_has(bitmap, row):
+                    raise _ArchivePageError('invalid archive directory')
+            bases.append(base)
+            bitmaps.append(bitmap)
+            expected += block
+        if expected > _ARCHIVE_PAGES:
+            raise _ArchivePageError('invalid archive directory')
+        return width, height, protected, bases, bitmaps, count
+
+    # -- page access ------------------------------------------------------
+
+    def _body(self, index):
+        cached = self._cache.get(index, _ARCHIVE_MISSING)
+        if cached is _ARCHIVE_MISSING:
+            try:
+                cached = _archive_unseal(self._device.read_page(index))
+            except Exception:
+                cached = None
+            self._cache[index] = cached
+        return cached
+
+    def _slot(self, page_index, slot):
+        body = self._body(page_index)
+        if body is None:
+            return _ARCHIVE_BAD
+        offset = slot * self._stride
+        return body[offset:offset + self._stride]
+
+    def _recover(self, capture, row):
+        """Return a stored present row, ``_ARCHIVE_BAD``, or ``None`` (absent)."""
+        if not _archive_has(self._bitmaps[capture], row):
+            return None
+        position = self._position[row]
+        value = self._slot(self._base[capture] + position // self._rows_per_page,
+                           position % self._rows_per_page)
+        if value is _ARCHIVE_BAD and row in self._protected_set:
+            index = self._protected_index[row]
+            value = self._slot(self._base[capture] + self._main_pages
+                               + index // self._rows_per_page,
+                               index % self._rows_per_page)
+        return value
+
+    # -- reading ----------------------------------------------------------
+
+    def read_rows(self, capture, rows):
+        if not _archive_is_int(capture) or not 0 <= capture < self._count:
+            raise FontError('invalid capture index')
+        if isinstance(rows, (str, bytes, bytearray)):
+            raise FontError('invalid rows')
+        try:
+            requested = list(rows)
+        except TypeError as error:
+            raise FontError('invalid rows') from error
+        if not _ARCHIVE_ROWS_MIN <= len(requested) <= _ARCHIVE_ROWS_MAX:
+            raise FontError('invalid rows')
+        seen = set()
+        for row in requested:
+            if not _archive_is_int(row) or not 0 <= row < self._height:
+                raise FontError('invalid row index')
+            if row in seen:
+                raise FontError('invalid row index')
+            seen.add(row)
+        result = []
+        for row in requested:
+            value = self._recover(capture, row)
+            result.append(None if value is _ARCHIVE_BAD else value)
+        return tuple(result)
+
+    def align(self, capture, template, radius, tolerance):
+        if not _archive_is_int(capture) or not 0 <= capture < self._count:
+            raise FontError('invalid capture index')
+        if (not _archive_is_int(radius)
+                or not 0 <= radius <= _ARCHIVE_RADIUS_MAX):
+            raise FontError('invalid radius')
+        if (not _archive_is_int(tolerance)
+                or not 0 <= tolerance <= _ARCHIVE_TOLERANCE_MAX):
+            raise FontError('invalid tolerance')
+        try:
+            rows = list(template)
+        except TypeError as error:
+            raise FontError('invalid template') from error
+        if len(rows) != self._height:
+            raise FontError('invalid template height')
+        template_bits = []
+        for row in rows:
+            if not isinstance(row, (bytes, bytearray)):
+                raise FontError('invalid template row')
+            if len(row) != self._stride:
+                raise FontError('invalid template row width')
+            template_bits.append(int.from_bytes(bytes(row), 'big'))
+
+        width = self._width
+        height = self._height
+        full = (1 << width) - 1
+        known = []
+        unknown = 0
+        for row in self._protected:
+            value = self._recover(capture, row)
+            if isinstance(value, (bytes, bytearray)):
+                known.append((row, int.from_bytes(value, 'big')))
+            else:
+                # A calibration row the camera never obtained (or one lost to
+                # an unrecoverable page fault) carries pixels that might each
+                # be lit or off.  No shift can rely on it, and it may hide a
+                # difference, so a completion could disagree with the others.
+                unknown += width
+
+        def differences(dx, dy):
+            total = 0
+            for row, bits in known:
+                source = row - dy
+                if 0 <= source < height:
+                    reference = template_bits[source]
+                    if dx >= 0:
+                        expected = reference >> dx
+                    else:
+                        expected = (reference << -dx) & full
+                else:
+                    expected = 0
+                total += (expected ^ bits).bit_count()
+            return total
+
+        candidates = []
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                if differences(dx, dy) <= tolerance:
+                    candidates.append((dx, dy))
+
+        if not candidates:
+            return ('mismatch', None)
+        if len(candidates) == 1:
+            dx, dy = candidates[0]
+            # Even the worst completion of the unknown calibration pixels must
+            # still match this one offset for the answer to be certain.
+            if differences(dx, dy) + unknown <= tolerance:
+                return ('aligned', (dx, dy))
+        return ('uncertain', None)
